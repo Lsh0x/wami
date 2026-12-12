@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.22.0](https://github.com/Lsh0x/wami/compare/v0.21.1...v0.22.0) (2026-12-12)
+
+
+### Features
+
+* **oauth:** host extensions for an OpenID Provider (claims per client, refresh chain limit, client verifier) ([#182](https://github.com/Lsh0x/wami/issues/182)) ([026dbed](https://github.com/Lsh0x/wami/commit/026dbed09dad5efaa6fce078f3285d49680bb2ff))
+
 ## [0.21.1](https://github.com/Lsh0x/wami/compare/v0.21.0...v0.21.1) (2026-11-13)
 
 
