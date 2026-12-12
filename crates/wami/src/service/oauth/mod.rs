@@ -85,6 +85,8 @@ pub struct OAuthService<S> {
     /// Whether access tokens declare `typ: at+jwt`. Off, for now — see
     /// [`OAuthService::with_explicit_typ`].
     explicit_typ: bool,
+    /// Claims the host's source adds, listed by discovery.
+    claims_supported: Vec<String>,
 }
 
 impl<S: OAuthStore> OAuthService<S> {
@@ -96,6 +98,7 @@ impl<S: OAuthStore> OAuthService<S> {
             issuer,
             lifetime: DEFAULT_TOKEN_LIFETIME,
             user_claims: None,
+            claims_supported: Vec::new(),
             explicit_typ: false,
         }
     }

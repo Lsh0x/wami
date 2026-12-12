@@ -9,7 +9,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 use wami_core::error::{AmiError, Result};
 
@@ -251,6 +253,9 @@ pub struct IdTokenClaims {
     /// What the user authenticated with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amr: Vec<String>,
+    /// The host's own claims, from [`UserProfile::extra`].
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 // One claim a reviewer will look for here and not find.
@@ -274,7 +279,36 @@ pub struct UserProfile {
     pub name: Option<String>,
     /// Email address, released under the `email` scope.
     pub email: Option<String>,
+    /// The host's own claims — `roles`, `email_verified`, whatever its relying
+    /// parties read — released as they are, in the ID token and `/userinfo`.
+    ///
+    /// Scopes do not filter these: the host is asked with the client and the
+    /// scopes in hand, so it already decided. A key wami sets itself
+    /// ([`REGISTERED_CLAIMS`]) is dropped, so a host can never rename the user
+    /// or readdress the token.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
+
+/// The claims wami sets itself, which [`UserProfile::extra`] may not.
+pub const REGISTERED_CLAIMS: &[&str] = &[
+    "sub",
+    "iss",
+    "aud",
+    "exp",
+    "iat",
+    "nbf",
+    "jti",
+    "nonce",
+    "name",
+    "email",
+    "auth_time",
+    "acr",
+    "amr",
+    "azp",
+    "scope",
+    "client_id",
+];
 
 /// What `/userinfo` answers — the same claims, without the token envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +321,9 @@ pub struct UserInfo {
     /// Present when the `email` scope was granted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// The host's own claims, from [`UserProfile::extra`].
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// The OpenID Provider metadata document — RFC 8414.
@@ -318,6 +355,9 @@ pub struct DiscoveryDocument {
     pub scopes_supported: Vec<String>,
     /// PKCE methods. `plain` is absent deliberately.
     pub code_challenge_methods_supported: Vec<String>,
+    /// The user claims this provider can release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims_supported: Vec<String>,
 }
 
 /// Generate an opaque, unguessable value for a code or refresh token.
@@ -338,6 +378,22 @@ fn released<'a>(
         has("profile").then_some(profile.name.as_ref()).flatten(),
         has("email").then_some(profile.email.as_ref()).flatten(),
     )
+}
+
+/// The host's claims, less any it may not set.
+fn released_extra(profile: &UserProfile) -> BTreeMap<String, Value> {
+    profile
+        .extra
+        .iter()
+        .filter(|(key, _)| {
+            let registered = REGISTERED_CLAIMS.contains(&key.as_str());
+            if registered {
+                log::warn!("a host claim tried to set the registered claim {key}; dropped");
+            }
+            !registered
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// Who an ID token is about, and for whom.
@@ -386,6 +442,7 @@ pub fn build_id_token_claims(
         auth_time: request.event.map(|e| e.at.timestamp()),
         acr: request.event.and_then(|e| e.acr.clone()),
         amr: request.event.map(|e| e.amr.clone()).unwrap_or_default(),
+        extra: released_extra(request.profile),
     }
 }
 
@@ -396,6 +453,7 @@ pub fn build_user_info(user_name: &str, scopes: &[String], profile: &UserProfile
         sub: user_name.to_string(),
         name: name.cloned(),
         email: email.cloned(),
+        extra: released_extra(profile),
     }
 }
 
@@ -428,6 +486,21 @@ pub fn build_discovery_document(issuer: &str, base_url: &str) -> DiscoveryDocume
         // `plain` is absent because it is not implemented, and it is not
         // implemented because it protects against nothing.
         code_challenge_methods_supported: vec!["S256".to_string()],
+        claims_supported: [
+            "sub",
+            "iss",
+            "aud",
+            "exp",
+            "iat",
+            "nonce",
+            "name",
+            "email",
+            "auth_time",
+            "acr",
+            "amr",
+        ]
+        .map(str::to_string)
+        .to_vec(),
     }
 }
 
@@ -566,6 +639,7 @@ mod tests {
         UserProfile {
             name: Some("Alice".into()),
             email: Some("alice@example.test".into()),
+            ..UserProfile::default()
         }
     }
 

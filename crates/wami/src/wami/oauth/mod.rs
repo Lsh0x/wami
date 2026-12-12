@@ -32,5 +32,5 @@ pub use oidc::{
     generate_opaque_value, validate_redirect_uri, AuthenticationEvent, AuthorizationCode,
     CodeChallenge, CodeChallengeMethod, DiscoveryDocument, IdTokenClaims, IdTokenRequest,
     RefreshToken, UserConsent, UserInfo, UserProfile, AUTHORIZATION_CODE_LIFETIME,
-    REFRESH_TOKEN_LIFETIME,
+    REFRESH_TOKEN_LIFETIME, REGISTERED_CLAIMS,
 };
