@@ -162,6 +162,12 @@ const WAMI_012: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "service/oauth/oidc.rs",
+        "claims_for_client",
+        "user_name",
+        "OIDC claims by bare user name (UserClaimsSource): wami 012",
+    ),
+    (
+        "service/oauth/oidc.rs",
         "grant_consent",
         "user_name",
         "a consent by client and bare user name: wami 012",

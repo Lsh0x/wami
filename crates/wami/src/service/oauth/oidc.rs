@@ -27,7 +27,7 @@
 //! get this wrong.
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 use wami_core::error::{AmiError, Result};
 
@@ -69,6 +69,22 @@ impl<T: OAuthStore + OAuthAuthorizationStore + OAuthRefreshStore + OAuthConsentS
 pub trait UserClaimsSource: Send + Sync {
     /// The profile of `user_name`, or `None` if there is nothing to release.
     async fn claims_for(&self, user_name: &str) -> Result<Option<UserProfile>>;
+
+    /// The profile of `user_name` as released to `client_id` under `scopes`.
+    ///
+    /// What wami calls. A host whose claims depend on the asking application
+    /// — the user's role *on that application* — answers here; one whose
+    /// claims do not keeps only [`claims_for`](Self::claims_for), which this
+    /// defaults to.
+    async fn claims_for_client(
+        &self,
+        user_name: &str,
+        client_id: &str,
+        scopes: &[String],
+    ) -> Result<Option<UserProfile>> {
+        let _ = (client_id, scopes);
+        self.claims_for(user_name).await
+    }
 }
 
 /// What the host asks for once it has authenticated a user.
@@ -174,6 +190,25 @@ impl<S: OidcStore> OAuthService<S> {
     /// Attach a source of profile claims for ID tokens and `/userinfo`.
     pub fn with_user_claims(mut self, claims: Arc<dyn UserClaimsSource>) -> Self {
         self.user_claims = Some(claims);
+        self
+    }
+
+    /// End every refresh chain `limit` after the sign-in it descends from.
+    ///
+    /// Rotation alone lets a chain live forever: each refresh mints a token
+    /// valid for [`REFRESH_TOKEN_LIFETIME`] more. With a limit, a refresh past
+    /// it revokes the chain and the user signs in again, and no replacement
+    /// expires later than the limit. A chain whose sign-in is unknown (no
+    /// [`AuthenticationEvent`]) cannot be dated, so it is refused.
+    pub fn with_refresh_chain_limit(mut self, limit: chrono::Duration) -> Self {
+        self.refresh_chain_limit = Some(limit);
+        self
+    }
+
+    /// Name the claims the host's [`UserClaimsSource`] adds, so discovery
+    /// lists them beside wami's own.
+    pub fn with_claims_supported(mut self, claims: Vec<String>) -> Self {
+        self.claims_supported = claims;
         self
     }
 
@@ -390,12 +425,31 @@ impl<S: OidcStore> OAuthService<S> {
             return Err(refused_refresh());
         }
 
+        let now = Utc::now();
+        if self.refresh_chain_limit.is_some() {
+            let Some(end) = self.chain_end(existing.event.as_ref()) else {
+                return Err(AmiError::AccessDenied {
+                    message: "refresh chain has no sign-in to be bounded from".to_string(),
+                });
+            };
+            if now >= end {
+                self.store
+                    .write()
+                    .await
+                    .revoke_refresh_chain(client_id, &existing.user_name)
+                    .await?;
+                return Err(AmiError::AccessDenied {
+                    message: "refresh chain expired; sign in again".to_string(),
+                });
+            }
+        }
+
         let replacement = RefreshToken {
             token: oidc::generate_opaque_value(),
             client_id: client_id.to_string(),
             user_name: existing.user_name.clone(),
             scopes: existing.scopes.clone(),
-            expires_at: Utc::now() + REFRESH_TOKEN_LIFETIME,
+            expires_at: self.refresh_expiry(now, existing.event.as_ref()),
             used_at: None,
             replaced_by: None,
             event: existing.event.clone(),
@@ -478,13 +532,21 @@ impl<S: OidcStore> OAuthService<S> {
             return Err(refused());
         }
 
-        let profile = self.profile_of(&claims.sub).await?;
+        let profile = self
+            .profile_of(&claims.sub, &claims.client_id, &scopes)
+            .await?;
         Ok(oidc::build_user_info(&claims.sub, &scopes, &profile))
     }
 
     /// The provider metadata for this service, served from `base_url`.
     pub fn discovery(&self, base_url: &str) -> DiscoveryDocument {
-        oidc::build_discovery_document(&self.issuer, base_url)
+        let mut doc = oidc::build_discovery_document(&self.issuer, base_url);
+        for claim in &self.claims_supported {
+            if !doc.claims_supported.contains(claim) {
+                doc.claims_supported.push(claim.clone());
+            }
+        }
+        doc
     }
 
     /// A registered, enabled client, or [`AmiError::AccessDenied`].
@@ -506,11 +568,36 @@ impl<S: OidcStore> OAuthService<S> {
     }
 
     /// What the host will release about a user, or nothing if it was not asked.
-    async fn profile_of(&self, user_name: &str) -> Result<UserProfile> {
+    async fn profile_of(
+        &self,
+        user_name: &str,
+        client_id: &str,
+        scopes: &[String],
+    ) -> Result<UserProfile> {
         match &self.user_claims {
-            Some(source) => Ok(source.claims_for(user_name).await?.unwrap_or_default()),
+            Some(source) => Ok(source
+                .claims_for_client(user_name, client_id, scopes)
+                .await?
+                .unwrap_or_default()),
             None => Ok(UserProfile::default()),
         }
+    }
+
+    /// When the chain descending from `event` ends, if it is bounded.
+    fn chain_end(&self, event: Option<&AuthenticationEvent>) -> Option<DateTime<Utc>> {
+        Some(event?.at + self.refresh_chain_limit?)
+    }
+
+    /// When a refresh token minted at `now` expires: its own lifetime, cut
+    /// short by the end of its chain.
+    fn refresh_expiry(
+        &self,
+        now: DateTime<Utc>,
+        event: Option<&AuthenticationEvent>,
+    ) -> DateTime<Utc> {
+        let lifetime = now + REFRESH_TOKEN_LIFETIME;
+        self.chain_end(event)
+            .map_or(lifetime, |end| lifetime.min(end))
     }
 
     /// Mint the access, refresh and (when `openid` is granted) ID tokens.
@@ -538,7 +625,9 @@ impl<S: OidcStore> OAuthService<S> {
             .map_err(signing_failed)?;
 
         let id_token = if scopes.iter().any(|s| s == "openid") {
-            let profile = self.profile_of(user_name).await?;
+            let profile = self
+                .profile_of(user_name, &client.client_id, scopes)
+                .await?;
             let id_claims = oidc::build_id_token_claims(
                 oidc::IdTokenRequest {
                     user_name,
@@ -562,7 +651,7 @@ impl<S: OidcStore> OAuthService<S> {
             client_id: client.client_id.clone(),
             user_name: user_name.to_string(),
             scopes: scopes.to_vec(),
-            expires_at: now + REFRESH_TOKEN_LIFETIME,
+            expires_at: self.refresh_expiry(now, event.as_ref()),
             used_at: None,
             replaced_by: None,
             event,
@@ -622,6 +711,7 @@ mod tests {
             Ok((user_name == "alice").then(|| UserProfile {
                 name: Some("Alice Example".into()),
                 email: Some("alice@example.test".into()),
+                ..UserProfile::default()
             }))
         }
     }
@@ -1463,6 +1553,316 @@ mod tests {
                 .unwrap()
                 .active
         );
+    }
+
+    /// A host that answers per client: the roles a user holds on the asking
+    /// application, and a record of who asked, for what.
+    #[derive(Default)]
+    struct PerClient {
+        asked: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
+    }
+
+    #[async_trait]
+    impl UserClaimsSource for PerClient {
+        async fn claims_for(&self, _user_name: &str) -> Result<Option<UserProfile>> {
+            panic!("a source that answers per client is asked per client");
+        }
+
+        async fn claims_for_client(
+            &self,
+            user_name: &str,
+            client_id: &str,
+            scopes: &[String],
+        ) -> Result<Option<UserProfile>> {
+            self.asked.lock().unwrap().push((
+                user_name.to_string(),
+                client_id.to_string(),
+                scopes.to_vec(),
+            ));
+            let mut extra = std::collections::BTreeMap::new();
+            extra.insert("roles".to_string(), serde_json::json!(["editor"]));
+            // A host bug, or a hostile directory: neither may rename the user
+            // nor readdress the token.
+            extra.insert("sub".to_string(), serde_json::json!("mallory"));
+            extra.insert("aud".to_string(), serde_json::json!("elsewhere"));
+            Ok(Some(UserProfile {
+                name: Some("Alice Example".into()),
+                email: None,
+                extra,
+            }))
+        }
+    }
+
+    async fn per_client_service(source: Arc<PerClient>) -> OAuthService<InMemoryOAuthStore> {
+        service().await.with_user_claims(source)
+    }
+
+    #[tokio::test]
+    async fn a_hosts_extra_claims_reach_the_id_token_and_userinfo() {
+        let source = Arc::new(PerClient::default());
+        let service = per_client_service(source).await;
+        let code = a_code(&service, &["openid", "profile"]).await;
+        let tokens = service
+            .exchange_code(exchange(&code, VERIFIER))
+            .await
+            .unwrap();
+
+        let id: IdTokenClaims = service
+            .keys
+            .verify_claims(tokens.id_token.as_ref().unwrap(), "app")
+            .unwrap();
+        assert_eq!(id.extra.get("roles"), Some(&serde_json::json!(["editor"])));
+
+        let info = service.user_info(&tokens.access_token, AUD).await.unwrap();
+        assert_eq!(
+            info.extra.get("roles"),
+            Some(&serde_json::json!(["editor"]))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extra_claim_never_overwrites_a_registered_one() {
+        let source = Arc::new(PerClient::default());
+        let service = per_client_service(source).await;
+        let code = a_code(&service, &["openid", "profile"]).await;
+        let tokens = service
+            .exchange_code(exchange(&code, VERIFIER))
+            .await
+            .unwrap();
+
+        let raw: serde_json::Value = service
+            .keys
+            .verify_claims(tokens.id_token.as_ref().unwrap(), "app")
+            .unwrap();
+        assert_eq!(raw["sub"], "alice");
+        assert_eq!(raw["aud"], "app");
+
+        let info = service.user_info(&tokens.access_token, AUD).await.unwrap();
+        let info = serde_json::to_value(info).unwrap();
+        assert_eq!(info["sub"], "alice");
+        assert!(info.get("aud").is_none(), "userinfo has no aud to forge");
+    }
+
+    #[tokio::test]
+    async fn the_source_learns_which_client_asks_on_every_path() {
+        let source = Arc::new(PerClient::default());
+        let service = per_client_service(source.clone()).await;
+        let code = a_code(&service, &["openid", "profile"]).await;
+        let first = service
+            .exchange_code(exchange(&code, VERIFIER))
+            .await
+            .unwrap();
+        service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .unwrap();
+        service.user_info(&first.access_token, AUD).await.unwrap();
+
+        let scopes = vec!["openid".to_string(), "profile".to_string()];
+        let expected = ("alice".to_string(), "app".to_string(), scopes);
+        assert_eq!(
+            *source.asked.lock().unwrap(),
+            vec![expected.clone(), expected.clone(), expected],
+            "code, refresh and userinfo each name the client"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_lists_the_registered_claims_and_the_hosts() {
+        let service = service()
+            .await
+            .with_claims_supported(vec!["roles".into(), "email_verified".into()]);
+        let doc = service.discovery("https://id.test");
+        for claim in [
+            "sub",
+            "name",
+            "email",
+            "auth_time",
+            "roles",
+            "email_verified",
+        ] {
+            assert!(
+                doc.claims_supported.iter().any(|c| c == claim),
+                "{claim} missing from {:?}",
+                doc.claims_supported
+            );
+        }
+    }
+
+    /// Tokens from a sign-in that happened `ago`, on a service whose chains
+    /// last `limit`.
+    async fn signed_in(
+        ago: chrono::Duration,
+        limit: Option<chrono::Duration>,
+    ) -> (
+        OAuthService<InMemoryOAuthStore>,
+        OidcTokens,
+        AuthenticationEvent,
+    ) {
+        let mut service = service().await;
+        if let Some(limit) = limit {
+            service = service.with_refresh_chain_limit(limit);
+        }
+        let event = AuthenticationEvent {
+            at: Utc::now() - ago,
+            acr: None,
+            amr: vec!["pwd".into()],
+        };
+        service
+            .grant_consent("app", "alice", vec!["openid".into()])
+            .await
+            .unwrap();
+        let mut req = request(&["openid"]);
+        req.event = Some(event.clone());
+        let code = match service.authorize(req).await.unwrap() {
+            Authorization::Code { code, .. } => code,
+            other => panic!("expected a code, got {other:?}"),
+        };
+        let tokens = service
+            .exchange_code(exchange(&code, VERIFIER))
+            .await
+            .unwrap();
+        (service, tokens, event)
+    }
+
+    #[tokio::test]
+    async fn a_chain_refreshes_until_its_limit_from_the_sign_in() {
+        let limit = chrono::Duration::hours(12);
+        let (service, first, event) =
+            signed_in(limit - chrono::Duration::minutes(1), Some(limit)).await;
+
+        let second = service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .unwrap();
+
+        // The replacement cannot outlive the chain, whatever the default
+        // lifetime of a refresh token says.
+        let stored = service
+            .store
+            .read()
+            .await
+            .get_refresh_token(&second.refresh_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.expires_at <= event.at + limit);
+    }
+
+    #[tokio::test]
+    async fn past_its_limit_a_chain_is_refused_and_revoked() {
+        let limit = chrono::Duration::hours(12);
+        let (service, first, _) =
+            signed_in(limit + chrono::Duration::seconds(1), Some(limit)).await;
+
+        let err = service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AmiError::AccessDenied { .. }));
+
+        let stored = service
+            .store
+            .read()
+            .await
+            .get_refresh_token(&first.refresh_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.used_at.is_some(), "the chain was revoked");
+    }
+
+    #[tokio::test]
+    async fn with_a_limit_a_chain_that_cannot_be_dated_is_refused() {
+        let service = service()
+            .await
+            .with_refresh_chain_limit(chrono::Duration::hours(12));
+        let code = a_code(&service, &["openid"]).await; // no event
+        let first = service
+            .exchange_code(exchange(&code, VERIFIER))
+            .await
+            .unwrap();
+
+        let err = service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AmiError::AccessDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn without_a_limit_an_old_chain_still_refreshes() {
+        let (service, first, _) = signed_in(chrono::Duration::days(3), None).await;
+        assert!(service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .is_ok());
+    }
+
+    /// A host that keeps its clients' secrets itself — two at once while one
+    /// rotates — and counts how often it is asked.
+    #[derive(Default)]
+    struct HostSecrets {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::service::oauth::ClientVerifier for HostSecrets {
+        async fn verify(&self, client_id: &str, secret: &str) -> Result<bool> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(client_id == "app" && (secret == "current" || secret == "next"))
+        }
+    }
+
+    fn exchange_with(code: &str, secret: &str) -> CodeExchange {
+        let mut exchange = exchange(code, VERIFIER);
+        exchange.client_secret = secret.into();
+        exchange
+    }
+
+    #[tokio::test]
+    async fn a_hosts_verifier_decides_the_secret_on_code_and_refresh() {
+        let secrets = Arc::new(HostSecrets::default());
+        let service = service().await.with_client_verifier(secrets.clone());
+
+        // The secret wami holds is no longer the one that counts.
+        let code = a_code(&service, &["openid"]).await;
+        assert!(service
+            .exchange_code(exchange_with(&code, "s3cret"))
+            .await
+            .is_err());
+        let first = service
+            .exchange_code(exchange_with(&code, "current"))
+            .await
+            .unwrap();
+
+        // Either secret of a rotation is accepted.
+        let second = service
+            .refresh_tokens("app", "next", &first.refresh_token)
+            .await
+            .unwrap();
+        let err = service
+            .refresh_tokens("app", "s3cret", &second.refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AmiError::AccessDenied { .. }));
+
+        assert_eq!(secrets.asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_client_is_refused_whatever_the_verifier_says() {
+        let service = service()
+            .await
+            .with_client_verifier(Arc::new(HostSecrets::default()));
+        let code = a_code(&service, &["openid"]).await;
+        service.disable_client("app").await.unwrap();
+
+        let err = service
+            .exchange_code(exchange_with(&code, "current"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Access denied: invalid client credentials");
     }
 
     #[tokio::test]

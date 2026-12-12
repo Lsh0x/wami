@@ -49,6 +49,7 @@ impl UserClaimsSource for Directory {
         Ok((user_name == "alice").then(|| UserProfile {
             name: Some("Alice Martin".to_string()),
             email: Some("alice@example.test".to_string()),
+            ..UserProfile::default()
         }))
     }
 }
