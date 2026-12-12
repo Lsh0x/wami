@@ -27,7 +27,7 @@
 //! get this wrong.
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 use wami_core::error::{AmiError, Result};
 
@@ -190,6 +190,18 @@ impl<S: OidcStore> OAuthService<S> {
     /// Attach a source of profile claims for ID tokens and `/userinfo`.
     pub fn with_user_claims(mut self, claims: Arc<dyn UserClaimsSource>) -> Self {
         self.user_claims = Some(claims);
+        self
+    }
+
+    /// End every refresh chain `limit` after the sign-in it descends from.
+    ///
+    /// Rotation alone lets a chain live forever: each refresh mints a token
+    /// valid for [`REFRESH_TOKEN_LIFETIME`] more. With a limit, a refresh past
+    /// it revokes the chain and the user signs in again, and no replacement
+    /// expires later than the limit. A chain whose sign-in is unknown (no
+    /// [`AuthenticationEvent`]) cannot be dated, so it is refused.
+    pub fn with_refresh_chain_limit(mut self, limit: chrono::Duration) -> Self {
+        self.refresh_chain_limit = Some(limit);
         self
     }
 
@@ -413,12 +425,31 @@ impl<S: OidcStore> OAuthService<S> {
             return Err(refused_refresh());
         }
 
+        let now = Utc::now();
+        if self.refresh_chain_limit.is_some() {
+            let Some(end) = self.chain_end(existing.event.as_ref()) else {
+                return Err(AmiError::AccessDenied {
+                    message: "refresh chain has no sign-in to be bounded from".to_string(),
+                });
+            };
+            if now >= end {
+                self.store
+                    .write()
+                    .await
+                    .revoke_refresh_chain(client_id, &existing.user_name)
+                    .await?;
+                return Err(AmiError::AccessDenied {
+                    message: "refresh chain expired; sign in again".to_string(),
+                });
+            }
+        }
+
         let replacement = RefreshToken {
             token: oidc::generate_opaque_value(),
             client_id: client_id.to_string(),
             user_name: existing.user_name.clone(),
             scopes: existing.scopes.clone(),
-            expires_at: Utc::now() + REFRESH_TOKEN_LIFETIME,
+            expires_at: self.refresh_expiry(now, existing.event.as_ref()),
             used_at: None,
             replaced_by: None,
             event: existing.event.clone(),
@@ -552,6 +583,23 @@ impl<S: OidcStore> OAuthService<S> {
         }
     }
 
+    /// When the chain descending from `event` ends, if it is bounded.
+    fn chain_end(&self, event: Option<&AuthenticationEvent>) -> Option<DateTime<Utc>> {
+        Some(event?.at + self.refresh_chain_limit?)
+    }
+
+    /// When a refresh token minted at `now` expires: its own lifetime, cut
+    /// short by the end of its chain.
+    fn refresh_expiry(
+        &self,
+        now: DateTime<Utc>,
+        event: Option<&AuthenticationEvent>,
+    ) -> DateTime<Utc> {
+        let lifetime = now + REFRESH_TOKEN_LIFETIME;
+        self.chain_end(event)
+            .map_or(lifetime, |end| lifetime.min(end))
+    }
+
     /// Mint the access, refresh and (when `openid` is granted) ID tokens.
     ///
     /// One place, so the code and refresh paths cannot drift into issuing
@@ -603,7 +651,7 @@ impl<S: OidcStore> OAuthService<S> {
             client_id: client.client_id.clone(),
             user_name: user_name.to_string(),
             scopes: scopes.to_vec(),
-            expires_at: now + REFRESH_TOKEN_LIFETIME,
+            expires_at: self.refresh_expiry(now, event.as_ref()),
             used_at: None,
             replaced_by: None,
             event,
@@ -1639,6 +1687,116 @@ mod tests {
                 doc.claims_supported
             );
         }
+    }
+
+    /// Tokens from a sign-in that happened `ago`, on a service whose chains
+    /// last `limit`.
+    async fn signed_in(
+        ago: chrono::Duration,
+        limit: Option<chrono::Duration>,
+    ) -> (
+        OAuthService<InMemoryOAuthStore>,
+        OidcTokens,
+        AuthenticationEvent,
+    ) {
+        let mut service = service().await;
+        if let Some(limit) = limit {
+            service = service.with_refresh_chain_limit(limit);
+        }
+        let event = AuthenticationEvent {
+            at: Utc::now() - ago,
+            acr: None,
+            amr: vec!["pwd".into()],
+        };
+        service
+            .grant_consent("app", "alice", vec!["openid".into()])
+            .await
+            .unwrap();
+        let mut req = request(&["openid"]);
+        req.event = Some(event.clone());
+        let code = match service.authorize(req).await.unwrap() {
+            Authorization::Code { code, .. } => code,
+            other => panic!("expected a code, got {other:?}"),
+        };
+        let tokens = service
+            .exchange_code(exchange(&code, VERIFIER))
+            .await
+            .unwrap();
+        (service, tokens, event)
+    }
+
+    #[tokio::test]
+    async fn a_chain_refreshes_until_its_limit_from_the_sign_in() {
+        let limit = chrono::Duration::hours(12);
+        let (service, first, event) =
+            signed_in(limit - chrono::Duration::minutes(1), Some(limit)).await;
+
+        let second = service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .unwrap();
+
+        // The replacement cannot outlive the chain, whatever the default
+        // lifetime of a refresh token says.
+        let stored = service
+            .store
+            .read()
+            .await
+            .get_refresh_token(&second.refresh_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.expires_at <= event.at + limit);
+    }
+
+    #[tokio::test]
+    async fn past_its_limit_a_chain_is_refused_and_revoked() {
+        let limit = chrono::Duration::hours(12);
+        let (service, first, _) =
+            signed_in(limit + chrono::Duration::seconds(1), Some(limit)).await;
+
+        let err = service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AmiError::AccessDenied { .. }));
+
+        let stored = service
+            .store
+            .read()
+            .await
+            .get_refresh_token(&first.refresh_token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.used_at.is_some(), "the chain was revoked");
+    }
+
+    #[tokio::test]
+    async fn with_a_limit_a_chain_that_cannot_be_dated_is_refused() {
+        let service = service()
+            .await
+            .with_refresh_chain_limit(chrono::Duration::hours(12));
+        let code = a_code(&service, &["openid"]).await; // no event
+        let first = service
+            .exchange_code(exchange(&code, VERIFIER))
+            .await
+            .unwrap();
+
+        let err = service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AmiError::AccessDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn without_a_limit_an_old_chain_still_refreshes() {
+        let (service, first, _) = signed_in(chrono::Duration::days(3), None).await;
+        assert!(service
+            .refresh_tokens("app", "s3cret", &first.refresh_token)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

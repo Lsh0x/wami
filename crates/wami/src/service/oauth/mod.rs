@@ -87,6 +87,9 @@ pub struct OAuthService<S> {
     explicit_typ: bool,
     /// Claims the host's source adds, listed by discovery.
     claims_supported: Vec<String>,
+    /// How long a refresh chain lives from its sign-in. `None`: as long as its
+    /// tokens keep being rotated.
+    refresh_chain_limit: Option<Duration>,
 }
 
 impl<S: OAuthStore> OAuthService<S> {
@@ -99,6 +102,7 @@ impl<S: OAuthStore> OAuthService<S> {
             lifetime: DEFAULT_TOKEN_LIFETIME,
             user_claims: None,
             claims_supported: Vec::new(),
+            refresh_chain_limit: None,
             explicit_typ: false,
         }
     }
