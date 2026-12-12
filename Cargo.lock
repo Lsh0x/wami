@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "wami"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "wami-scope-tests"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "grafeo",
  "grafeo-common",
