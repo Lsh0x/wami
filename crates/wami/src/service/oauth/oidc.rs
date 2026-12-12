@@ -1799,6 +1799,72 @@ mod tests {
             .is_ok());
     }
 
+    /// A host that keeps its clients' secrets itself — two at once while one
+    /// rotates — and counts how often it is asked.
+    #[derive(Default)]
+    struct HostSecrets {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::service::oauth::ClientVerifier for HostSecrets {
+        async fn verify(&self, client_id: &str, secret: &str) -> Result<bool> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(client_id == "app" && (secret == "current" || secret == "next"))
+        }
+    }
+
+    fn exchange_with(code: &str, secret: &str) -> CodeExchange {
+        let mut exchange = exchange(code, VERIFIER);
+        exchange.client_secret = secret.into();
+        exchange
+    }
+
+    #[tokio::test]
+    async fn a_hosts_verifier_decides_the_secret_on_code_and_refresh() {
+        let secrets = Arc::new(HostSecrets::default());
+        let service = service().await.with_client_verifier(secrets.clone());
+
+        // The secret wami holds is no longer the one that counts.
+        let code = a_code(&service, &["openid"]).await;
+        assert!(service
+            .exchange_code(exchange_with(&code, "s3cret"))
+            .await
+            .is_err());
+        let first = service
+            .exchange_code(exchange_with(&code, "current"))
+            .await
+            .unwrap();
+
+        // Either secret of a rotation is accepted.
+        let second = service
+            .refresh_tokens("app", "next", &first.refresh_token)
+            .await
+            .unwrap();
+        let err = service
+            .refresh_tokens("app", "s3cret", &second.refresh_token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AmiError::AccessDenied { .. }));
+
+        assert_eq!(secrets.asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_client_is_refused_whatever_the_verifier_says() {
+        let service = service()
+            .await
+            .with_client_verifier(Arc::new(HostSecrets::default()));
+        let code = a_code(&service, &["openid"]).await;
+        service.disable_client("app").await.unwrap();
+
+        let err = service
+            .exchange_code(exchange_with(&code, "current"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Access denied: invalid client credentials");
+    }
+
     #[tokio::test]
     async fn discovery_reports_this_services_issuer() {
         let service = service().await;

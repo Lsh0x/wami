@@ -57,6 +57,7 @@
 
 pub mod oidc;
 
+use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -74,6 +75,20 @@ use crate::wami::sts::jwt::KeyManager;
 pub trait OAuthStore: OAuthClientStore + OAuthTokenStore {}
 impl<T: OAuthClientStore + OAuthTokenStore> OAuthStore for T {}
 
+/// Who checks a client's secret, when the host keeps it rather than wami.
+///
+/// A host may hold its clients' secrets in its own shape — two at once while
+/// one rotates, hashed its own way. Attached with
+/// [`OAuthService::with_client_verifier`], it decides every secret, and the
+/// `secret_hash` of the stored [`OAuthClient`] is not read. The client must
+/// still be registered and enabled in the store: the verifier answers only
+/// whether the secret is right.
+#[async_trait]
+pub trait ClientVerifier: Send + Sync {
+    /// Whether `secret` authenticates `client_id`.
+    async fn verify(&self, client_id: &str, secret: &str) -> Result<bool>;
+}
+
 /// Issues, introspects and revokes OAuth access tokens.
 pub struct OAuthService<S> {
     store: Arc<RwLock<S>>,
@@ -90,6 +105,8 @@ pub struct OAuthService<S> {
     /// How long a refresh chain lives from its sign-in. `None`: as long as its
     /// tokens keep being rotated.
     refresh_chain_limit: Option<Duration>,
+    /// Checks client secrets in wami's place, when the host keeps them.
+    client_verifier: Option<Arc<dyn ClientVerifier>>,
 }
 
 impl<S: OAuthStore> OAuthService<S> {
@@ -103,8 +120,15 @@ impl<S: OAuthStore> OAuthService<S> {
             user_claims: None,
             claims_supported: Vec::new(),
             refresh_chain_limit: None,
+            client_verifier: None,
             explicit_typ: false,
         }
+    }
+
+    /// Let the host check client secrets — see [`ClientVerifier`].
+    pub fn with_client_verifier(mut self, verifier: Arc<dyn ClientVerifier>) -> Self {
+        self.client_verifier = Some(verifier);
+        self
     }
 
     /// Override how long issued tokens live.
@@ -187,7 +211,14 @@ impl<S: OAuthStore> OAuthService<S> {
             .await?
             .ok_or_else(refused)?;
 
-        if !client.enabled || !verify_secret(secret, &client.secret_hash)? {
+        if !client.enabled {
+            return Err(refused());
+        }
+        let verified = match &self.client_verifier {
+            Some(verifier) => verifier.verify(client_id, secret).await?,
+            None => verify_secret(secret, &client.secret_hash)?,
+        };
+        if !verified {
             return Err(refused());
         }
 
